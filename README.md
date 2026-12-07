@@ -73,8 +73,18 @@ at the top of each section on another machine.
 | `ALT + =` / `ALT + x` | zoom / close pane |
 | `ALT + 1…9` | jump to tab |
 | `ALT + o` | frosted glass on/off |
-| `ALT + SHIFT + P` / `S` | project launcher / switch workspace |
+| `ALT + SHIFT + P` / `S` | open project as a tab / switch workspace |
 | `ALT + SHIFT + W` | PowerShell 7 tab |
+
+**Tabs survive restarts.** About once a minute every tab's splits, split sizes
+and folders are saved
+([resurrect.wezterm](https://github.com/MLFlexer/resurrect.wezterm), fetched
+automatically). Starting WezTerm brings all the tabs back; Claude panes start
+`claude --continue`. `ALT + SHIFT + P` opens a project as a tab named after it
+(or jumps to it), and a project tab you closed comes back with its own splits.
+Saved files are in `%APPDATA%\wezterm\plugins\…resurrect…\state\`
+(`workspace\default.json` = all tabs, `tab\<project>.json` = one project);
+delete a project's file to get the default Claude + shell layout back.
 
 ALT+R and ALT+Z are left alone: the NVIDIA app hooks them globally.
 ALT+V/P/T/M are left free for Claude Code.

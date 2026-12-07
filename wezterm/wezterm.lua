@@ -109,8 +109,11 @@ config.win32_system_backdrop = 'Acrylic'
 config.default_cursor_style = 'BlinkingBar'
 config.cursor_thickness = '2px'
 config.cursor_blink_rate = 700
-config.cursor_blink_ease_in = 'EaseOut'
-config.cursor_blink_ease_out = 'EaseOut'
+-- 'Constant' = plain on/off blink. The EaseOut fade redrew the whole window
+-- at animation_fps nonstop and cost ~27% of the GUI thread (measured
+-- 2026-12-07), which made typed keys show up in bursts.
+config.cursor_blink_ease_in = 'Constant'
+config.cursor_blink_ease_out = 'Constant'
 
 -- Unfocused panes fade so it is obvious where typing goes.
 config.inactive_pane_hsb = { saturation = 0.8, brightness = 0.6 }
@@ -149,9 +152,26 @@ config.initial_rows = 40
 config.max_fps = 120
 config.animation_fps = 60
 
--- If scrolling ever tears or the GPU misbehaves, try switching this to
--- 'WebGpu' (or 'Software' as a last resort).
+-- This PC has three display adapters (NVIDIA RTX, the board's ASPEED chip and
+-- Parsec's virtual display). OpenGL doesn't let us choose, and typing felt
+-- laggy (keys arriving in bursts), so render with WebGpu pinned to the NVIDIA
+-- card. Falls back to OpenGL if no NVIDIA adapter is found.
+-- Check what's in use: CTRL+SHIFT+L (debug overlay).
 config.front_end = 'OpenGL'
+local ok_gpus, gpus = pcall(function() return wezterm.gui and wezterm.gui.enumerate_gpus() or {} end)
+local nvidia
+for _, gpu in ipairs(ok_gpus and gpus or {}) do
+  if gpu.device_type == 'DiscreteGpu' and (gpu.name or ''):find('NVIDIA', 1, true) then
+    if not nvidia or gpu.backend == 'Vulkan' then -- prefer Vulkan, else first match
+      nvidia = gpu
+    end
+  end
+end
+if nvidia then
+  config.front_end = 'WebGpu'
+  config.webgpu_preferred_adapter = nvidia
+  config.webgpu_power_preference = 'HighPerformance'
+end
 
 -- ------------------------------------------------------------- behaviour --
 
@@ -177,55 +197,230 @@ config.adjust_window_size_when_changing_font_size = false
 
 -- ------------------------------------------------------- project launcher --
 
--- ALT+SHIFT+P: fuzzy-pick a project under D:\Projects (top level, or one level
--- down inside group folders like Rust\, JS\). A project is a folder with
--- .git, Cargo.toml, package.json or pyproject.toml. Opening one creates a
--- workspace named after it: Claude Code on the left, a shell on the right.
--- Picking it again later just switches back to that workspace.
+-- ALT+SHIFT+P: fuzzy-pick a folder under D:\Projects. Lists every top-level
+-- folder, and the folders inside group folders like Unreal\, Unity\, Rust\
+-- (a top-level folder that isn't a project itself). A folder counts as a
+-- project when it has one of the MARKERS below; that also picks its icon.
+-- Opening one creates a tab named after it: Claude Code on the left, a shell
+-- on the right. Picking it again later just jumps to that tab.
 local PROJECTS_ROOT = 'D:/Projects'
-local MARKERS = {
-  { 'Cargo.toml', wezterm.nerdfonts.dev_rust },
-  { 'package.json', wezterm.nerdfonts.dev_nodejs_small },
-  { 'pyproject.toml', wezterm.nerdfonts.dev_python },
-  { '.git', wezterm.nerdfonts.dev_git },
+local nfp = wezterm.nerdfonts
+local MARKERS = { -- first match wins
+  { '*.uproject', nfp.md_unreal },
+  { 'ProjectSettings', nfp.md_unity },
+  { 'project.godot', nfp.dev_godot },
+  { '*.toe', nfp.md_vector_bezier }, -- TouchDesigner
+  { '*.blend', nfp.md_blender_software },
+  { 'Cargo.toml', nfp.dev_rust },
+  { 'package.json', nfp.dev_nodejs_small },
+  { 'pyproject.toml', nfp.dev_python },
+  { 'go.mod', nfp.dev_go },
+  { 'build.zig', nfp.seti_zig },
+  { '*.sln', nfp.md_language_csharp },
+  { '.git', nfp.dev_git },
 }
 
+-- Icon for a project folder, or nil if it has no marker.
+local function project_icon(dir)
+  for _, m in ipairs(MARKERS) do
+    if #wezterm.glob(dir .. '/' .. m[1]) > 0 then
+      return m[2] or nfp.md_folder
+    end
+  end
+end
+
+-- On Windows the '*/' glob also matches files (e.g. .zip archives).
+local function is_dir(path)
+  return (pcall(wezterm.read_dir, path))
+end
+
 local function list_projects()
-  local found = {} -- rel path -> icon (first marker in MARKERS order wins)
-  for depth = 1, 2 do
-    local prefix = depth == 1 and '*/' or '*/*/'
-    for _, m in ipairs(MARKERS) do
-      for _, hit in ipairs(wezterm.glob(PROJECTS_ROOT .. '/' .. prefix .. m[1])) do
-        local rel = hit:gsub('\\', '/'):sub(#PROJECTS_ROOT + 2):gsub('/[^/]+$', '')
-        local parent = rel:match('^([^/]+)/')
-        -- skip subfolders of a top-level project (e.g. MyApp/frontend)
-        if not found[rel] and not (parent and found[parent] and depth == 2) then
-          found[rel] = m[2]
+  local choices = {}
+  local function add(dir, icon)
+    local rel = dir:gsub('\\', '/'):gsub('/$', ''):sub(#PROJECTS_ROOT + 2)
+    table.insert(choices, {
+      id = PROJECTS_ROOT .. '/' .. rel,
+      label = (icon or nfp.md_folder) .. '  ' .. rel:gsub('/', ' / '),
+    })
+  end
+  for _, top in ipairs(wezterm.glob(PROJECTS_ROOT .. '/*/')) do
+    top = top:gsub('[/\\]$', '')
+    if is_dir(top) then
+      local icon = project_icon(top)
+      add(top, icon)
+      if not icon then -- group folder: list what's inside too
+        for _, sub in ipairs(wezterm.glob(top:gsub('\\', '/') .. '/*/')) do
+          sub = sub:gsub('[/\\]$', '')
+          if is_dir(sub) then
+            add(sub, project_icon(sub))
+          end
         end
       end
     end
-  end
-  local choices = {}
-  for rel, icon in pairs(found) do
-    table.insert(choices, { id = PROJECTS_ROOT .. '/' .. rel, label = icon .. '  ' .. rel:gsub('/', ' / ') })
   end
   table.sort(choices, function(a, b) return a.id:lower() < b.id:lower() end)
   return choices
 end
 
+-- Remember layouts across restarts (resurrect.wezterm plugin). About once a
+-- minute, two things are saved: every window's tabs (splits, split sizes,
+-- each pane's folder), and each project tab on its own under its name.
+--   * WezTerm starting with no command rebuilds all the tabs.
+--   * ALT+SHIFT+P on a project you closed rebuilds that tab's splits.
+-- Panes come back as fresh shells; panes that were running Claude Code start
+-- `claude --continue` (the last conversation in that folder).
+-- Saved files: %APPDATA%\wezterm\plugins\...resurrect...\state\
+--   workspace\default.json = all tabs, tab\<project>.json = one project tab.
+-- Delete a project's tab file to get the default Claude + shell layout back.
+local ok_res, resurrect = pcall(wezterm.plugin.require, 'https://github.com/MLFlexer/resurrect.wezterm')
+if not ok_res then
+  wezterm.log_warn('resurrect.wezterm not loaded: ' .. tostring(resurrect))
+  resurrect = nil
+else
+  resurrect.state_manager.set_max_nlines(0) -- layout only, no scrollback text
+end
+
+local function pane_is_claude(pane)
+  local proc = (pane:get_foreground_process_name() or ''):lower()
+  local title = pane:get_title() or ''
+  return proc:find('claude', 1, true) ~= nil or title:find('^✳') ~= nil
+    or title:find('^\226[\160-\163]') ~= nil or title:find('^\226\151[\144-\147]') ~= nil
+end
+
+-- The plugin only records programs that use the full-screen display, and
+-- Claude Code doesn't, so mark Claude panes in the saved tree by position.
+local function mark_claude(tab, tab_state)
+  local claude_at = {}
+  for _, p in ipairs(tab:panes_with_info()) do
+    if pane_is_claude(p.pane) then
+      claude_at[p.left .. ',' .. p.top] = true
+    end
+  end
+  local function mark(node)
+    if node then
+      node.claude = claude_at[node.left .. ',' .. node.top]
+      mark(node.right)
+      mark(node.bottom)
+    end
+  end
+  mark(tab_state and tab_state.pane_tree)
+end
+
+local function save_workspace(name)
+  local state = { workspace = name, window_states = {} }
+  for _, mux_win in ipairs(wezterm.mux.all_windows()) do
+    if mux_win:get_workspace() == name then
+      local win_state = resurrect.window_state.get_window_state(mux_win)
+      for i, tab in ipairs(mux_win:tabs()) do
+        mark_claude(tab, win_state.tabs[i])
+        -- Project tabs (titled by ALT+SHIFT+P) are also kept on their own.
+        local title = tab:get_title()
+        if title and title ~= '' then
+          resurrect.state_manager.save_state(win_state.tabs[i])
+        end
+      end
+      table.insert(state.window_states, win_state)
+    end
+  end
+  if #state.window_states > 0 then
+    resurrect.state_manager.save_state(state)
+  end
+end
+
+-- Called from update-right-status (runs every second or so); saves at most
+-- once a minute.
+local function autosave_layouts()
+  if not resurrect then
+    return
+  end
+  local now = os.time()
+  if now - (wezterm.GLOBAL.layouts_saved_at or 0) < 60 then
+    return
+  end
+  wezterm.GLOBAL.layouts_saved_at = now
+  for _, name in ipairs(wezterm.mux.get_workspace_names()) do
+    local ok, err = pcall(save_workspace, name)
+    if not ok then
+      wezterm.log_warn('saving layout ' .. name .. ' failed: ' .. tostring(err))
+    end
+  end
+end
+
+local function on_pane_restore(node)
+  if node.claude then
+    node.pane:send_text 'claude --continue\r'
+  elseif node.alt_screen_active and node.process then
+    node.pane:send_text(wezterm.shell_join_args(node.process.argv) .. '\r')
+  end
+end
+
+local RESTORE_OPTS = { relative = true, resize_window = false, on_pane_restore = on_pane_restore }
+
+local function load_saved(name, kind)
+  if not resurrect then
+    return nil
+  end
+  local ok, state = pcall(resurrect.state_manager.load_state, name, kind)
+  if ok and type(state) == 'table' and next(state) then
+    return state
+  end
+end
+
+-- Started with no command: bring back every tab from last time.
+wezterm.on('gui-startup', function(cmd)
+  if cmd and cmd.args then
+    wezterm.mux.spawn_window(cmd)
+    return
+  end
+  local state = load_saved('default', 'workspace')
+  local first = state and state.window_states and state.window_states[1]
+  local root = first and first.tabs and first.tabs[1] and first.tabs[1].pane_tree
+  local cwd = root and root.cwd ~= '' and root.cwd or nil
+  local _, _, mux_win = wezterm.mux.spawn_window { cwd = cwd }
+  if root then
+    -- don't let the autosave overwrite the file before the restore is done
+    wezterm.GLOBAL.layouts_saved_at = os.time()
+    local ok, err = pcall(resurrect.workspace_state.restore_workspace, state, {
+      window = mux_win,
+      relative = true,
+      resize_window = false,
+      on_pane_restore = on_pane_restore,
+    })
+    if not ok then
+      wezterm.log_warn('restoring tabs failed: ' .. tostring(err))
+    end
+  end
+end)
+
+-- ALT+SHIFT+P result: jump to the project's tab if it is open in this window;
+-- otherwise open a new tab, rebuilding its saved splits if there are any, else
+-- Claude Code on the left and a shell on the right.
 local function open_project(window, pane, path)
   local name = path:match('([^/]+)$')
-  for _, ws in ipairs(wezterm.mux.get_workspace_names()) do
-    if ws == name then
-      window:perform_action(act.SwitchToWorkspace { name = name }, pane)
+  local mux_win = window:mux_window()
+  for _, tab in ipairs(mux_win:tabs()) do
+    if tab:get_title() == name then
+      tab:activate()
       return
     end
   end
-  local _, main, _ = wezterm.mux.spawn_window { workspace = name, cwd = path }
-  main:split { direction = 'Right', size = 0.4, cwd = path }
-  main:send_text 'claude\r'
-  window:perform_action(act.SwitchToWorkspace { name = name }, pane)
-  main:activate()
+  local saved = load_saved(name, 'tab')
+  local root = saved and saved.pane_tree
+  local tab, main = mux_win:spawn_tab { cwd = (root and root.cwd ~= '' and root.cwd) or path }
+  tab:set_title(name)
+  if root then
+    local opts = { pane = main }
+    for k, v in pairs(RESTORE_OPTS) do
+      opts[k] = v
+    end
+    resurrect.tab_state.restore_tab(tab, saved, opts)
+    tab:set_title(name)
+  else
+    main:split { direction = 'Right', size = 0.4, cwd = path }
+    main:send_text 'claude\r'
+    main:activate()
+  end
+  tab:activate()
 end
 
 local pick_project = wezterm.action_callback(function(window, pane)
@@ -429,6 +624,7 @@ end
 
 wezterm.on('update-right-status', function(window, _)
   refresh_status(window)
+  autosave_layouts()
 end)
 
 -- OSC 9 / 777 toasts (Claude Code "iterm2" channel) are shown unless they come
@@ -448,6 +644,9 @@ wezterm.on('bell', function(window, pane)
     return
   end
   local rung = wezterm.GLOBAL.rung
+  if not rung[id] then
+    wezterm.GLOBAL.rung_count = (wezterm.GLOBAL.rung_count or 0) + 1
+  end
   rung[id] = true
   wezterm.GLOBAL.rung = rung
   refresh_status(window) -- redraw the tab bar now so the orange mark shows
@@ -553,22 +752,50 @@ local function fit(s, width)
   return cut:gsub('%s+$', '') .. '…'
 end
 
+-- format-tab-title runs for every tab on every tab-bar redraw. Reading a
+-- pane's foreground_process_name walks the Windows process tree each time,
+-- and that alone held the GUI thread at ~30% (measured 2026-12-07). So the
+-- icon and label are cached per pane and refreshed at most once a second.
+-- Not keyed on the pane title: Claude Code animates a spinner in its title
+-- several times a second, which would defeat the cache.
+local tab_cache = {}
+local function cached_icon_and_label(tab)
+  local key = tab.tab_id .. ':' .. tab.active_pane.pane_id
+  local now = os.time()
+  local c = tab_cache[key]
+  if c and c.t == now then
+    return c.icon, c.label
+  end
+  local icon, label = tab_icon_and_label(tab)
+  tab_cache[key] = { t = now, icon = icon, label = label }
+  return icon, label
+end
+
 wezterm.on('format-tab-title', function(tab, _, _, _, hover, max_width)
-  local rung = wezterm.GLOBAL.rung
+  -- Walking tab.panes on every redraw is costly, so only do it while some
+  -- pane is actually marked (rung_any is set by the bell handler).
   local flagged = false
-  for _, p in ipairs(tab.panes) do
-    local id = tostring(p.pane_id)
-    if rung[id] then
-      if tab.is_active then
-        rung[id] = nil -- visiting the tab clears the mark
-      else
-        flagged = true
+  if (wezterm.GLOBAL.rung_count or 0) > 0 then
+    local rung = wezterm.GLOBAL.rung
+    local cleared = 0
+    for _, p in ipairs(tab.panes) do
+      local id = tostring(p.pane_id)
+      if rung[id] then
+        if tab.is_active then
+          rung[id] = nil -- visiting the tab clears the mark
+          cleared = cleared + 1
+        else
+          flagged = true
+        end
       end
     end
+    if cleared > 0 then -- writing GLOBAL re-serialises it; only do so on change
+      wezterm.GLOBAL.rung = rung
+      wezterm.GLOBAL.rung_count = math.max(0, (wezterm.GLOBAL.rung_count or 0) - cleared)
+    end
   end
-  wezterm.GLOBAL.rung = rung
 
-  local icon, label = tab_icon_and_label(tab)
+  local icon, label = cached_icon_and_label(tab)
   if flagged then
     label = '● ' .. label
   end
